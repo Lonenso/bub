@@ -34,6 +34,10 @@ class TelegramSettings(BaseSettings):
         default=None,
         description="Optional proxy URL for connecting to Telegram API, e.g. 'http://user:pass@host:port' or 'socks5://host:port'.",
     )
+    allow_restart: bool = Field(
+        default=False,
+        description="If true, allow privileged users to restart the gateway via /restart (requires external supervisor).",
+    )
 
 
 NO_ACCESS_MESSAGE = "You are not allowed to chat with me. Please deploy your own instance of Bub."
@@ -176,6 +180,7 @@ class TelegramChannel(Channel):
             builder = builder.proxy(proxy)
         self._app = builder.build()
         self._app.add_handler(CommandHandler("start", self._on_start))
+        self._app.add_handler(CommandHandler("restart", self._on_restart, block=False))
         self._app.add_handler(CommandHandler("bub", self._on_message, has_args=True, block=False))
         self._app.add_handler(TelegramMessageHandler(~filters.COMMAND, self._on_message, block=False))
         await self._app.initialize()
@@ -234,6 +239,28 @@ class TelegramChannel(Channel):
             await update.message.reply_text("Access denied.")
             return
         await self._on_receive(await self._build_message(update.message))
+
+    async def _on_restart(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message is None or update.effective_user is None:
+            return
+        if not self._settings.allow_restart:
+            await update.message.reply_text("Restart is disabled.")
+            return
+        chat_id = str(update.message.chat_id)
+        if self._allow_chats and chat_id not in self._allow_chats:
+            return
+        user = update.effective_user
+        sender_tokens = {str(user.id)}
+        if user.username:
+            sender_tokens.add(user.username)
+        if self._allow_users and sender_tokens.isdisjoint(self._allow_users):
+            await update.message.reply_text("Access denied.")
+            return
+
+        await update.message.reply_text("Restarting gateway...")
+
+        # Exit the process so that an external supervisor (e.g. a shell loop) can restart it.
+        raise SystemExit(0)
 
     async def _build_message(self, message: Message) -> ChannelMessage:
         chat_id = str(message.chat_id)
@@ -294,14 +321,42 @@ class TelegramMessageParser:
         self._bot_getter = bot_getter
 
     async def parse(self, message: Message) -> tuple[str, dict[str, Any]]:
+        from bub.builtin.settings import load_settings
+
+        settings = load_settings()
         msg_type = _message_type(message)
         content, media = f"[Unsupported message type: {msg_type}]", None
+
         if msg_type == "text":
             content, media = getattr(message, "text", None) or "", None
         else:
             parser = getattr(self, f"_parse_{msg_type}", None)
             if parser is not None:
                 content, media = await parser(message)
+
+        # Optional: voice transcription
+        if msg_type == "voice" and settings.telegram_transcribe_voice and isinstance(media, dict):
+            data_fetcher = media.get("data_fetcher")
+            if callable(data_fetcher):
+                try:
+                    from bub.builtin.asr import transcribe_ogg_opus_bytes
+
+                    audio_bytes = await data_fetcher()
+                    result = await transcribe_ogg_opus_bytes(
+                        audio_bytes,
+                        model_size=settings.asr_model,
+                        language=settings.asr_language,
+                    )
+                    if result.text:
+                        content = result.text
+                        media = {
+                            **media,
+                            "transcript": result.text,
+                            "transcript_language": result.language,
+                        }
+                except Exception as exc:
+                    logger.warning(f"Failed to transcribe Telegram voice message: {exc}")
+
         metadata = exclude_none({
             "message_id": message.message_id,
             "type": _message_type(message),

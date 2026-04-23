@@ -48,6 +48,13 @@ class AgentSettings(BaseSettings):
     client_args: dict[str, Any] | None = None
     verbose: int = Field(default=0, description="Verbosity level for logging. Higher means more verbose.", ge=0, le=2)
 
+    telegram_transcribe_voice: bool = Field(
+        default=False,
+        description="If true, automatically transcribe Telegram voice messages into text (requires ffmpeg + faster-whisper).",
+    )
+    asr_model: str = Field(default="small", description="ASR model size/name for voice transcription (faster-whisper).")
+    asr_language: str | None = Field(default=None, description="Optional language hint for ASR (e.g. 'en', 'zh').")
+
     @classmethod
     def settings_customise_sources(
         cls,

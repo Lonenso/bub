@@ -34,6 +34,8 @@ dependencies = [
     "rapidfuzz>=3.14.3",
     "aiohttp>=3.13.3",
     "httpx[socks]>=0.28.1",
+    "faster-whisper>=1.2.1",
+    "pydub>=0.25.1",
 ]
 
 [project.urls]
