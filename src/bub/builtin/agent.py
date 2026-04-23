@@ -483,11 +483,21 @@ class Agent:
 
         raise RuntimeError(f"max_steps_reached={self.settings.max_steps}")
 
-    def _load_skills_prompt(self, prompt: str, workspace: Path, allowed_skills: set[str] | None = None) -> str:
+    def _load_skills_prompt(
+        self,
+        prompt: str,
+        workspace: Path,
+        allowed_skills: set[str] | None = None,
+        state: State | None = None,
+    ) -> str:
+        blocked_skills: set[str] = set()
+        if str((state or {}).get("session_id", "")).startswith("telegram:"):
+            blocked_skills.add("telegram")
         skill_index = {
             skill.name.casefold(): skill
             for skill in discover_skills(workspace)
-            if allowed_skills is None or skill.name.casefold() in allowed_skills
+            if (allowed_skills is None or skill.name.casefold() in allowed_skills)
+            and skill.name.casefold() not in blocked_skills
         }
         expanded_skills = set(HINT_RE.findall(prompt)) & set(skill_index.keys())
         return render_skills_prompt(list(skill_index.values()), expanded_skills=expanded_skills)
@@ -566,7 +576,7 @@ class Agent:
         if tools_prompt:
             blocks.append(tools_prompt)
         workspace = workspace_from_state(state)
-        if skills_prompt := self._load_skills_prompt(prompt, workspace, allowed_skills):
+        if skills_prompt := self._load_skills_prompt(prompt, workspace, allowed_skills, state=state):
             blocks.append(skills_prompt)
         return "\n\n".join(blocks)
 
@@ -598,8 +608,101 @@ def _resolve_tool_auto_result(output: ToolAutoResult) -> _ToolAutoOutcome:
     return _ToolAutoOutcome(kind="error", error=f"{error_kind}: {output.error.message}")
 
 
+def _serialize_openai_codex_output_item(item: Any) -> dict[str, Any] | None:
+    model_dump = getattr(item, "model_dump", None)
+    if callable(model_dump):
+        payload = model_dump()
+        if isinstance(payload, dict):
+            return payload
+        return None
+    if isinstance(item, dict):
+        return dict(item)
+    return None
+
+
+def _restore_openai_codex_completed_response(
+    provider_cls: Any,
+    *,
+    completed_response: Any | None,
+    output_items: list[Any],
+    usage: dict[str, Any] | Any | None,
+) -> Any | None:
+    if completed_response is None:
+        return None
+    existing_output = getattr(completed_response, "output", None)
+    if isinstance(existing_output, list) and existing_output:
+        return None
+    if not output_items:
+        return None
+
+    model_dump = getattr(completed_response, "model_dump", None)
+    response_cls = type(completed_response)
+    model_validate = getattr(response_cls, "model_validate", None)
+    if not callable(model_dump) or not callable(model_validate):
+        return None
+
+    serialized_output = [payload for item in output_items if (payload := _serialize_openai_codex_output_item(item)) is not None]
+    if not serialized_output:
+        return None
+
+    payload = model_dump()
+    payload["output"] = serialized_output
+    payload["usage"] = provider_cls._normalize_response_usage(getattr(completed_response, "usage", None) or usage)
+    return model_validate(payload)
+
+
+def _patch_openai_codex_response_collection() -> None:
+    from republic.clients.openai_codex import OpenAICodexProvider
+
+    if getattr(OpenAICodexProvider, "_bub_output_patch_applied", False):
+        return
+
+    original_build_response = OpenAICodexProvider._build_response
+    original_handle_response_event = OpenAICodexProvider._handle_response_event
+
+    def patched_collect_responses_events(events: list[Any]) -> Any:
+        text_parts: list[str] = []
+        tool_calls: dict[str, dict[str, Any]] = {}
+        output_items: list[Any] = []
+        usage: dict[str, Any] | Any | None = None
+        completed_response: Any | None = None
+
+        for event in events:
+            if getattr(event, "type", None) == "response.output_item.done":
+                item = getattr(event, "item", None)
+                if item is not None:
+                    output_items.append(item)
+            completed_response, usage = original_handle_response_event(
+                event=event,
+                text_parts=text_parts,
+                tool_calls=tool_calls,
+                completed_response=completed_response,
+                usage=usage,
+            )
+
+        restored_response = _restore_openai_codex_completed_response(
+            OpenAICodexProvider,
+            completed_response=completed_response,
+            output_items=output_items,
+            usage=usage,
+        )
+        if restored_response is not None:
+            return restored_response
+        return original_build_response(
+            completed_response=completed_response,
+            text="".join(text_parts),
+            tool_calls=tool_calls,
+            usage=usage,
+        )
+
+    OpenAICodexProvider._collect_responses_events = staticmethod(patched_collect_responses_events)
+    OpenAICodexProvider._bub_output_patch_applied = True
+
+
 def _build_llm(settings: AgentSettings, tape_store: AsyncTapeStore, tape_context: TapeContext) -> LLM:
     from republic.auth.openai_codex import openai_codex_oauth_resolver
+
+    _patch_openai_codex_response_collection()
 
     return LLM(
         settings.model,
@@ -611,7 +714,7 @@ def _build_llm(settings: AgentSettings, tape_store: AsyncTapeStore, tape_context
         client_args=settings.client_args,
         api_format=settings.api_format,
         context=tape_context,
-        verbose=settings.verbose,
+        verbose=max(settings.verbose, 1),
     )
 
 

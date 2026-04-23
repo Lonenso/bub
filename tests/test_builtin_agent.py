@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncGenerator
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -45,6 +47,110 @@ def test_build_llm_passes_codex_resolver_to_republic(monkeypatch) -> None:
     assert captured["kwargs"]["api_key_resolver"] is resolver
     assert captured["kwargs"]["tape_store"] is tape_store
     assert captured["kwargs"]["context"] == "ctx"
+    assert captured["kwargs"]["verbose"] == 1
+
+
+def test_build_llm_preserves_explicit_verbose_level(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeLLM:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(agent_module, "LLM", FakeLLM)
+    monkeypatch.setattr(openai_codex, "openai_codex_oauth_resolver", lambda: None)
+
+    settings = AgentSettings(model="openai:gpt-5-codex", api_key=None, api_base=None, verbose=2)
+
+    agent_module._build_llm(settings, object(), "ctx")
+
+    assert captured["kwargs"]["verbose"] == 2
+
+
+def test_restore_openai_codex_completed_response_rebuilds_empty_completed_response() -> None:
+    class FakeResponse:
+        def __init__(self, output: list[dict[str, object]], usage: dict[str, int]) -> None:
+            self.output = output
+            self.usage = usage
+
+        def model_dump(self) -> dict[str, object]:
+            return {"output": self.output, "usage": self.usage, "status": "completed"}
+
+        @classmethod
+        def model_validate(cls, payload: dict[str, object]) -> FakeResponse:
+            return cls(payload["output"], payload["usage"])  # type: ignore[arg-type]
+
+    class FakeProvider:
+        @staticmethod
+        def _normalize_response_usage(usage: dict[str, int]) -> dict[str, int]:
+            return usage
+
+    class FakeItem:
+        def model_dump(self) -> dict[str, object]:
+            return {"type": "message", "content": [{"type": "output_text", "text": "ok"}], "role": "assistant"}
+
+    restored = agent_module._restore_openai_codex_completed_response(
+        FakeProvider,
+        completed_response=FakeResponse(output=[], usage={"total_tokens": 5}),
+        output_items=[FakeItem()],
+        usage={"total_tokens": 5},
+    )
+
+    assert restored is not None
+    assert restored.output == [{"type": "message", "content": [{"type": "output_text", "text": "ok"}], "role": "assistant"}]
+
+
+def test_restore_openai_codex_completed_response_keeps_existing_output() -> None:
+    class FakeResponse:
+        def __init__(self) -> None:
+            self.output = [{"type": "message"}]
+
+    class FakeProvider:
+        @staticmethod
+        def _normalize_response_usage(usage: object) -> object:
+            return usage
+
+    restored = agent_module._restore_openai_codex_completed_response(
+        FakeProvider,
+        completed_response=FakeResponse(),
+        output_items=[{"type": "message"}],
+        usage=None,
+    )
+
+    assert restored is None
+
+
+def test_load_skills_prompt_excludes_telegram_skill_for_telegram_sessions(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    captured: dict[str, object] = {}
+    agent = _make_agent()
+
+    monkeypatch.setattr(
+        agent_module,
+        "discover_skills",
+        lambda workspace: [
+            SimpleNamespace(name="telegram", description="telegram skill"),
+            SimpleNamespace(name="shell", description="shell skill"),
+        ],
+    )
+
+    def fake_render_skills_prompt(skills: list[object], expanded_skills: object = ()) -> str:
+        captured["names"] = [skill.name for skill in skills]
+        return "prompt"
+
+    monkeypatch.setattr(agent_module, "render_skills_prompt", fake_render_skills_prompt)
+
+    result = agent._load_skills_prompt(
+        "prompt",
+        tmp_path,
+        None,
+        state={"session_id": "telegram:123"},
+    )
+
+    assert result == "prompt"
+    assert captured["names"] == ["shell"]
 
 
 # ---------------------------------------------------------------------------

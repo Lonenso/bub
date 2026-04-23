@@ -64,6 +64,68 @@ class FakeFramework:
         return None
 
 
+class _TelegramStartRecorder:
+    def __init__(self) -> None:
+        self.request_kwargs: dict[str, object] = {}
+        self.builder_calls: list[tuple[str, object]] = []
+
+
+class _TelegramDummyUpdater:
+    def __init__(self, recorder: _TelegramStartRecorder) -> None:
+        self._recorder = recorder
+
+    async def start_polling(self, **kwargs) -> None:
+        self._recorder.builder_calls.append(("start_polling", kwargs))
+
+
+class _TelegramDummyApp:
+    def __init__(self, recorder: _TelegramStartRecorder) -> None:
+        self.updater = _TelegramDummyUpdater(recorder)
+        self.handlers: list[object] = []
+        self._recorder = recorder
+
+    def add_handler(self, handler: object) -> None:
+        self.handlers.append(handler)
+
+    async def initialize(self) -> None:
+        self._recorder.builder_calls.append(("initialize", None))
+
+    async def start(self) -> None:
+        self._recorder.builder_calls.append(("start", None))
+
+
+class _TelegramDummyBuilder:
+    def __init__(self, recorder: _TelegramStartRecorder) -> None:
+        self._recorder = recorder
+
+    def token(self, token: str) -> _TelegramDummyBuilder:
+        self._recorder.builder_calls.append(("token", token))
+        return self
+
+    def get_updates_request(self, request: object) -> _TelegramDummyBuilder:
+        self._recorder.builder_calls.append(("get_updates_request", request))
+        return self
+
+    def proxy(self, proxy: str) -> _TelegramDummyBuilder:
+        self._recorder.builder_calls.append(("proxy", proxy))
+        return self
+
+    def get_updates_proxy(self, proxy: str) -> _TelegramDummyBuilder:
+        raise AssertionError(f"get_updates_proxy should not be called: {proxy}")
+
+    def build(self) -> _TelegramDummyApp:
+        self._recorder.builder_calls.append(("build", None))
+        return _TelegramDummyApp(self._recorder)
+
+
+class _TelegramDummyApplication:
+    recorder: _TelegramStartRecorder
+
+    @staticmethod
+    def builder() -> _TelegramDummyBuilder:
+        return _TelegramDummyBuilder(_TelegramDummyApplication.recorder)
+
+
 def _message(
     content: str,
     *,
@@ -374,6 +436,33 @@ async def test_telegram_channel_send_extracts_json_message_and_skips_blank() -> 
 
 
 @pytest.mark.asyncio
+async def test_telegram_channel_start_passes_proxy_via_get_updates_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BUB_TELEGRAM_TOKEN", "token")
+    monkeypatch.setenv("BUB_TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+
+    recorder = _TelegramStartRecorder()
+    _TelegramDummyApplication.recorder = recorder
+
+    def fake_httpx_request(**kwargs: object) -> object:
+        recorder.request_kwargs.update(kwargs)
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.setattr("bub.channels.telegram.Application", _TelegramDummyApplication)
+    monkeypatch.setattr("bub.channels.telegram.HTTPXRequest", fake_httpx_request)
+
+    channel = TelegramChannel(lambda message: None)
+
+    await channel.start(asyncio.Event())
+
+    assert recorder.request_kwargs == {"read_timeout": 30, "proxy": "socks5://127.0.0.1:1080"}
+    assert ("proxy", "socks5://127.0.0.1:1080") in recorder.builder_calls
+    assert ("initialize", None) in recorder.builder_calls
+    assert ("start", None) in recorder.builder_calls
+
+
+@pytest.mark.asyncio
 async def test_telegram_channel_build_message_returns_command_directly() -> None:
     channel = TelegramChannel(lambda message: None)
     channel._parser = SimpleNamespace(parse=_async_return((",help", {"type": "text"})), get_reply=_async_return(None))
@@ -389,7 +478,7 @@ async def test_telegram_channel_build_message_returns_command_directly() -> None
 
 
 @pytest.mark.asyncio
-async def test_telegram_channel_build_message_wraps_payload_and_disables_outbound(
+async def test_telegram_channel_build_message_wraps_payload_and_uses_telegram_outbound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     channel = TelegramChannel(lambda message: None)
@@ -404,7 +493,7 @@ async def test_telegram_channel_build_message_wraps_payload_and_disables_outboun
 
     result = await channel._build_message(message)
 
-    assert result.output_channel == "null"
+    assert result.output_channel == "telegram"
     assert result.is_active is True
     assert '"message": "hello"' in result.content
     assert '"reply_to_message"' in result.content
